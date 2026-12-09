@@ -79,15 +79,19 @@ app.post("/respond", async (req, res) => {
   }
   try {
     let result;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const models = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+    let lastErr;
+    for (const name of models) {
       try {
-        result = await model.generateContent(said, { timeout: 10000 });
+        const m = genAI.getGenerativeModel({ model: name, systemInstruction: SYSTEM_PROMPT });
+        result = await m.generateContent(said, { timeout: 10000 });
         break;
       } catch (e) {
-        if (attempt === 2) throw e;
-        await new Promise((r) => setTimeout(r, 1000));
+        lastErr = e;
+        console.error(`Model ${name} failed:`, e.message);
       }
     }
+    if (!result) throw lastErr;
     const reply = result.response.text().trim();
     console.log(`Agent: ${reply}`);
     res.type("text/xml").send(sayGather(reply));
