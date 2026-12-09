@@ -78,7 +78,16 @@ app.post("/respond", async (req, res) => {
     return res.type("text/xml").send(sayGather("Sorry, I did not catch that. Could you say it again?"));
   }
   try {
-    const result = await model.generateContent(said);
+    let result;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        result = await model.generateContent(said, { timeout: 10000 });
+        break;
+      } catch (e) {
+        if (attempt === 2) throw e;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
     const reply = result.response.text().trim();
     console.log(`Agent: ${reply}`);
     res.type("text/xml").send(sayGather(reply));
