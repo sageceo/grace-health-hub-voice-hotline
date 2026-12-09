@@ -48,18 +48,44 @@ app.get("/", (req, res) => {
   res.send("Grace Health Hub voice hotline is running. POST /incoming-call for Twilio.");
 });
 
-// Twilio hits this when a call comes in. Answer with TwiML that hands the
-// caller to Conversation Relay.
-app.post("/incoming-call", (req, res) => {
-  const from = req.body.From || "unknown";
-  console.log(`Incoming call from ${from}`);
-  const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+// Vercel serverless cannot hold the ConversationRelay WebSocket open, which
+// made live calls fail with Twilio's "application error". The live route is
+// therefore a pure-HTTP Say/Gather loop; /relay below stays for a host that
+// supports persistent WebSockets.
+const VOICE = "Google.en-NG-Standard-A";
+const escapeXml = (s) =>
+  String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+const sayGather = (text) => `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Connect>
-    <ConversationRelay url="${PUBLIC_WS_URL}" welcomeGreeting="Hello, this is Grace Health Hub. How can I help you today?" voice="Google.en-NG-Standard-A" language="en-NG" transcriptionProvider="google" />
-  </Connect>
+  <Gather input="speech" language="en-NG" speechTimeout="auto" action="/respond" method="POST">
+    <Say voice="${VOICE}">${escapeXml(text)}</Say>
+  </Gather>
+  <Say voice="${VOICE}">I did not hear anything. Please call again when you are ready. Goodbye.</Say>
 </Response>`;
-  res.type("text/xml").send(twiml);
+
+app.post("/incoming-call", (req, res) => {
+  console.log(`Incoming call from ${req.body.From || "unknown"}`);
+  res.type("text/xml").send(
+    sayGather("Hello, this is Grace Health Hub. How can I help you today?")
+  );
+});
+
+app.post("/respond", async (req, res) => {
+  const said = (req.body.SpeechResult || "").trim();
+  console.log(`Caller said: ${said}`);
+  if (!said) {
+    return res.type("text/xml").send(sayGather("Sorry, I did not catch that. Could you say it again?"));
+  }
+  try {
+    const result = await model.generateContent(said);
+    const reply = result.response.text().trim();
+    console.log(`Agent: ${reply}`);
+    res.type("text/xml").send(sayGather(reply));
+  } catch (err) {
+    console.error("Gemini error:", err.message);
+    res.type("text/xml").send(sayGather("Sorry, I had a little trouble there. Could you say that again?"));
+  }
 });
 
 const server = app.listen(PORT, () => {
