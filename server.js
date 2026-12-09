@@ -27,7 +27,7 @@ const path = require("path");
 
 const PORT = Number(process.env.PORT || 8080);
 const PUBLIC_WS_URL = process.env.PUBLIC_WS_URL || `ws://localhost:${PORT}/relay`;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
 const SYSTEM_PROMPT = fs.readFileSync(
   path.join(__dirname, "system-prompt.md"),
