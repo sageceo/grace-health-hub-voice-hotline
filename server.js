@@ -27,7 +27,7 @@ const path = require("path");
 
 const PORT = Number(process.env.PORT || 8080);
 const PUBLIC_WS_URL = process.env.PUBLIC_WS_URL || `ws://localhost:${PORT}/relay`;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 
 const SYSTEM_PROMPT = fs.readFileSync(
   path.join(__dirname, "system-prompt.md"),
@@ -79,7 +79,7 @@ app.post("/respond", async (req, res) => {
   }
   try {
     let result;
-    const models = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+    const models = [GEMINI_MODEL, "gemini-3.8-flash"];
     let lastErr;
     for (const name of models) {
       try {
