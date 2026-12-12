@@ -75,10 +75,11 @@ function speechNormalize(text) {
     .replace(/https?:\/\/\S+/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  // Cap at ~2 sentences / 320 chars: long answers are painful on a call.
+  // Cap at ~3 short sentences / 320 chars (~50 words, ~20s spoken max):
+  // long answers are painful on a call and invite false silence nudges.
   const sentences = t.match(/[^.!?]+[.!?]+/g) || [t];
   t = sentences.slice(0, 3).join(" ").trim();
-  if (t.length > 380) t = t.slice(0, 377).replace(/\s+\S*$/, "") + "…";
+  if (t.length > 320) t = t.slice(0, 317).replace(/\s+\S*$/, "") + "…";
   return t || "Sorry, could you say that again?";
 }
 
@@ -380,56 +381,138 @@ const server = app.listen(PORT, () => {
 });
 
 // ---- ConversationRelay WebSocket ---------------------------------------------
+// Silence-nudge state machine (fixed 2026-12-12 after Samuel's live test:
+// "parts I didn't interrupt, it paused and said I am still here").
+// Root cause was arming a fixed 12s timer the moment reply text was SENT,
+// before TTS playback finished — any reply spoken longer than 12s fired the
+// nudge during/just after Grace's own speech. Now:
+//  - playback duration is estimated from word count (~2.4 words/sec +
+//    punctuation pauses + buffer); the silence window starts only after
+//    estimated playback ends;
+//  - ANY caller activity (partial prompt, final prompt, interrupt, DTMF)
+//    resets the timer and the nudge count;
+//  - never nudge while the brain is thinking or Grace is speaking;
+//  - max two nudges per silence episode, second after a longer gap, then
+//    stop — never loop.
+const SILENCE_MS = Number(process.env.SILENCE_MS || 15000); // true-silence window
+const NUDGE2_MS = Number(process.env.NUDGE2_MS || 25000); // longer gap before 2nd nudge
+const SPEECH_MS_PER_WORD = Number(process.env.SPEECH_MS_PER_WORD || 420); // ~2.38 wps
+const NUDGES = [
+  "I am still here. How can I help you?",
+  "Take your time. I am here when you are ready, or press 0 for a human.",
+];
+function estimateSpeechMs(text) {
+  const words = String(text || "").trim().split(/\s+/).filter(Boolean).length;
+  const pauses = (String(text || "").match(/[.!?,;:]/g) || []).length;
+  return words * SPEECH_MS_PER_WORD + pauses * 220 + 900; // + TTS start buffer
+}
+
 const wss = new WebSocketServer({ server, path: "/relay" });
 wss.on("connection", (ws) => {
   let callSid = null;
   const state = { turns: [], empty: 0, ts: Date.now() };
   let silenceTimer = null;
-  const armSilence = () => {
-    clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => {
-      if (ws.readyState === ws.OPEN)
-        ws.send(JSON.stringify({ type: "text", token: "I am still here. How can I help you?", last: true }));
-    }, 12000);
+  let speakingUntil = 0; // estimated end of Grace's current TTS playback
+  let thinking = false; // brain request in flight
+  let nudgesSent = 0; // per silence episode, max 2
+  let generation = 0; // only the latest final prompt may reply
+  const sidTag = () => `…${String(callSid || "unknown").slice(-4)}`;
+
+  const sendText = (token) => {
+    if (ws.readyState !== ws.OPEN) return false;
+    ws.send(JSON.stringify({ type: "text", token, last: true }));
+    speakingUntil = Date.now() + estimateSpeechMs(token);
+    return true;
   };
+
+  // Arm the nudge for `windowMs` of TRUE silence after playback ends.
+  const armSilence = (windowMs = SILENCE_MS) => {
+    clearTimeout(silenceTimer);
+    if (nudgesSent >= NUDGES.length) return; // never loop
+    const delay = Math.max(0, speakingUntil - Date.now()) + windowMs;
+    silenceTimer = setTimeout(() => {
+      if (ws.readyState !== ws.OPEN) return;
+      if (thinking || Date.now() < speakingUntil) { armSilence(windowMs); return; }
+      const nudge = NUDGES[nudgesSent];
+      nudgesSent += 1;
+      console.log(`Silence nudge ${nudgesSent}/${NUDGES.length} (${sidTag()})`);
+      if (sendText(nudge) && nudgesSent < NUDGES.length) armSilence(NUDGE2_MS);
+    }, delay);
+  };
+
+  // Any caller activity ends the silence episode.
+  const callerActivity = () => {
+    nudgesSent = 0;
+    clearTimeout(silenceTimer);
+  };
+
+  // Welcome greeting is spoken by Twilio from TwiML; estimate its playback
+  // so the first silence window starts after Grace finishes greeting.
+  speakingUntil = Date.now() + estimateSpeechMs(GREETING);
   armSilence();
 
   ws.on("message", async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
-    if (msg.type === "setup") { callSid = msg.callSid; console.log(`Relay call ${callSid}`); return; }
-    if (msg.type === "interrupt") { console.log(`Caller interrupted (${callSid})`); return; }
+    if (msg.type === "setup") { callSid = msg.callSid; console.log(`Relay call ${sidTag()}`); return; }
+    if (msg.type === "interrupt") {
+      // Barge-in: playback stopped, caller is taking the turn.
+      console.log(`Caller interrupted (${sidTag()})`);
+      speakingUntil = Date.now();
+      callerActivity();
+      armSilence();
+      return;
+    }
     if (msg.type === "dtmf") {
+      callerActivity();
       const reply = msg.digit === "0"
         ? "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment."
         : msg.digit === "1"
           ? "The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like to order?"
           : null;
-      if (reply) ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
+      if (reply) { sendText(reply); armSilence(); }
+      else armSilence();
       return;
     }
-    if (msg.type === "error") { console.error(`Relay error (${callSid}):`, msg.description || msg); return; }
+    if (msg.type === "error") { console.error(`Relay error (${sidTag()}):`, msg.description || msg); return; }
     if (msg.type !== "prompt") return;
     const isFinal = msg.last === true || msg.isFinal === true;
-    if (!isFinal) return;
+    if (!isFinal) {
+      // Partial prompt: caller has started speaking — never nudge over them.
+      callerActivity();
+      armSilence();
+      return;
+    }
     const said = String(msg.voicePrompt || "").trim();
-    if (!said) return;
-    clearTimeout(silenceTimer);
+    callerActivity();
+    if (!said) { armSilence(); return; }
+    const myGeneration = ++generation;
+    thinking = true;
     const started = Date.now();
     const fast = fastPath(said);
     try {
       const reply = fast ? fast.reply : await askBrain(state, said);
+      if (myGeneration !== generation) return; // superseded by a newer turn
+      thinking = false;
       remember(state, "caller", said); remember(state, "grace", reply);
       persistSession(callSid, state, "relay", Boolean(fast && fast.end));
-      console.log(`Relay agent (${Date.now() - started}ms): ${reply}`);
-      ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
-      if (fast && fast.end) ws.send(JSON.stringify({ type: "end" }));
+      console.log(`Relay agent (${Date.now() - started}ms, speech~${Math.round(estimateSpeechMs(reply) / 1000)}s, ${sidTag()}): ${reply}`);
+      sendText(reply);
+      if (fast && fast.end) {
+        // Let the goodbye finish speaking before ending the session.
+        const wait = Math.max(0, speakingUntil - Date.now());
+        setTimeout(() => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "end" })); }, wait);
+      } else {
+        armSilence();
+      }
     } catch (err) {
+      if (myGeneration !== generation) return;
+      thinking = false;
       console.error("Gemini error:", err.message);
-      ws.send(JSON.stringify({ type: "text", token: "Sorry, I had a little trouble there. Could you say that again?", last: true }));
+      sendText("Sorry, I had a little trouble there. Could you say that again?");
+      armSilence();
     }
-    armSilence();
   });
-  ws.on("close", () => { clearTimeout(silenceTimer); persistSession(callSid, state, "relay", true); console.log(`Relay call ended (${callSid})`); });
-  ws.on("error", (err) => console.error(`WebSocket error (${callSid}):`, err.message));
+  ws.on("close", () => { clearTimeout(silenceTimer); persistSession(callSid, state, "relay", true); console.log(`Relay call ended (${sidTag()})`); });
+  ws.on("error", (err) => console.error(`WebSocket error (${sidTag()}):`, err.message));
 });
