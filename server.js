@@ -56,7 +56,8 @@ const LANG = "en-GB";
 const GREETING = "Hello, this is Grace Health Hub. How can I help you today?";
 // Speech-recognition hints: product/brand words en-GB STT would mangle.
 const HINTS = [
-  "Grace Health Hub", "Proslick", "Faforon", "Salud", "Spidex 21", "Spidex 19",
+  "Grace Health Hub", "Faforlife", "Proslick", "Prosclick", "Faforon", "Salud Extra", "Be Cool",
+  "Spidex 12", "Spidex 15", "Spidex 17", "Spidex 18", "Spidex 19", "Spidex 20", "Spidex 21",
   "Prostate Care Support Pack", "prostate", "urinate", "urination", "naira",
   "seventy five thousand", "fifteen thousand", "delivery", "order",
 ].join(", ");
@@ -207,9 +208,9 @@ function fastPath(said) {
   if (/\b(human|real person|agent|representative|speak to (someone|a person)|customer care)/.test(s))
     return { reply: "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment." };
   if (/\b(how much|price|cost|how many naira)/.test(s))
-    return { reply: "The Prostate Care Support Pack, all five products, is 75,000 naira. Single products are 15,000 naira each. Would you like to order the pack?" };
+    return { reply: "The Prostate Care Support Pack, all five products, is 75,000 naira. Single products are 15,000 naira each. Would you like help ordering, or more detail first?" };
   if (/\b(dosage|how (do i|to) (take|use)|how many (times|tablets|capsules)|duration|how long (does|will) (it|the pack) last)/.test(s))
-    return { reply: "Dosage and quantities are given after your order is placed, so you use it correctly. Shall I help you place the order?" };
+    return { reply: "Dosage and quantities are given after your order is placed, so you use it correctly. Would you like more detail first, or help ordering when you are ready?" };
   if (/\b(refund|money back)/.test(s))
     return { reply: "We do not offer refunds, sir. What I can do is make sure you order the right thing. What would you like to know?" };
   if (/^(bye|goodbye|thank you,? bye|that is all|that's all|no,? thank you)\b/.test(s))
@@ -356,7 +357,7 @@ app.post("/respond", async (req, res) => {
 
   // Keypad shortcuts: 0 = human, 1 = price/order.
   if (digits === "0") return res.type("text/xml").send(sayGather("Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment."));
-  if (digits === "1") return res.type("text/xml").send(sayGather("The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like to order?"));
+  if (digits === "1") return res.type("text/xml").send(sayGather("The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like help ordering, or more detail first?"));
 
   if (!said) {
     state.empty += 1;
@@ -483,7 +484,7 @@ wss.on("connection", (ws) => {
       const reply = msg.digit === "0"
         ? "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment."
         : msg.digit === "1"
-          ? "The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like to order?"
+          ? "The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like help ordering, or more detail first?"
           : null;
       if (reply) { sendText(reply); armSilence(); }
       else armSilence();
