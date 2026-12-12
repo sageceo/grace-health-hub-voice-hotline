@@ -126,9 +126,12 @@ function supabaseHeaders(extra = {}) {
 // "configured", which masked the 401 above. No PII, no key material.
 let lastPersist = { ok: null, status: null, at: null, error: null };
 async function notePersist(r, callSid) {
-  const body = r.ok ? "" : (await r.text().catch(() => "")).slice(0, 200).replace(/\d{7,}/g, "…");
-  lastPersist = { ok: r.ok, status: r.status, at: new Date().toISOString(), error: r.ok ? null : body };
-  if (r.ok) console.log(`Supabase persist ok (${r.status}) for call …${String(callSid).slice(-4)}`);
+  const raw = (await r.text().catch(() => "")).slice(0, 300);
+  let proof = null;
+  try { const j = JSON.parse(raw); if (j && typeof j.turns_count === "number") proof = j.turns_count; } catch {}
+  const body = raw.replace(/\d{7,}/g, "…");
+  lastPersist = { ok: r.ok, status: r.status, at: new Date().toISOString(), turns_count: proof, error: r.ok ? null : body };
+  if (r.ok) console.log(`Supabase persist ok (${r.status}, turns=${proof}) for call …${String(callSid).slice(-4)}`);
   else console.error(`Supabase persist FAILED ${r.status} for call …${String(callSid).slice(-4)}: ${body}`);
   return r.ok;
 }

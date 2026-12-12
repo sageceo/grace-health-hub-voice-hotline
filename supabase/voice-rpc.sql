@@ -2,8 +2,12 @@
 -- Render uses the public anon/publishable key; this SECURITY DEFINER RPC is
 -- the only write path. Tables keep RLS on with no anon select/update/delete
 -- policies, so caller PII cannot be read back with the public key.
-CREATE OR REPLACE FUNCTION public.voice_persist_session(p_session jsonb, p_order jsonb DEFAULT NULL)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+-- Returns proof-of-write {ok, turns_count} in the same transaction: voice
+-- tables have RLS with no anon policies, so rows cannot be read back with
+-- the publishable key to verify — the return value is the verification.
+DROP FUNCTION IF EXISTS public.voice_persist_session(jsonb, jsonb);
+CREATE FUNCTION public.voice_persist_session(p_session jsonb, p_order jsonb DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
   IF p_session->>'call_sid' IS NULL OR length(p_session->>'call_sid') > 64 THEN
     RAISE EXCEPTION 'invalid call_sid';
@@ -28,6 +32,9 @@ BEGIN
       delivery_address=COALESCE(EXCLUDED.delivery_address, voice_orders.delivery_address),
       notes=EXCLUDED.notes, updated_at=now();
   END IF;
+  RETURN jsonb_build_object('ok', true, 'call_sid', p_session->>'call_sid',
+    'turns_count', jsonb_array_length(COALESCE(p_session->'turns','[]'::jsonb)),
+    'order_written', p_order IS NOT NULL);
 END $$;
 REVOKE ALL ON FUNCTION public.voice_persist_session(jsonb, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.voice_persist_session(jsonb, jsonb) TO anon;
