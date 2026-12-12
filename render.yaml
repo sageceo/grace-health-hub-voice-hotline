@@ -2,8 +2,8 @@
 # Samuel's free stack: Render free web service (persistent WebSocket)
 # + UptimeRobot pinging /health every 5 min (never sleeps)
 # + Supabase persistence (restarts don't forget).
-# Secrets are sync:false — set them in the Render dashboard only,
-# never in this file, chat, or the repo.
+# No secret values in this file, chat, or repo. Blueprint needs zero
+# secret entry: brain via Vercel, persistence via public anon RPC.
 services:
   - type: web
     name: grace-health-hub-voice-hotline
@@ -21,11 +21,9 @@ services:
         value: gemini-3.5-flash-lite
       - key: SUPABASE_URL
         value: https://wpabklnjkmcjvxgonnnb.supabase.co
-      # PUBLIC_WS_URL / PUBLIC_BASE_URL are derived in server.js from
-      # RENDER_EXTERNAL_URL — no manual URL config needed.
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: TWILIO_AUTH_TOKEN
-        sync: false
+      # NO SECRETS ON RENDER (Samuel: add them yourself, don't stress me).
+      # Gemini key stays on Vercel; Relay asks Vercel /grace-reply (BRAIN_URL).
+      # Supabase persistence uses public anon key + write-only RPC, added
+      # as SUPABASE_ANON_KEY env after first deploy (publishable, not secret).
+      - key: BRAIN_URL
+        value: https://grace-health-hub-voice-hotline.vercel.app

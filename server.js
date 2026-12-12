@@ -107,7 +107,8 @@ function remember(state, role, text) {
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY in the host env, calls still work
 // and history stays in-process. Service-role key lives ONLY in Render env.
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || "";
+const SUPABASE_ANON = !process.env.SUPABASE_SERVICE_ROLE_KEY && Boolean(process.env.SUPABASE_ANON_KEY);
 const persistEnabled = Boolean(SUPABASE_URL && SUPABASE_KEY);
 
 function extractOrder(state) {
@@ -135,6 +136,16 @@ async function persistSession(callSid, state, mode, ended = false) {
     ...(ended ? { ended_at: new Date().toISOString() } : {}),
   };
   try {
+    if (SUPABASE_ANON) {
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/voice_persist_session`, {
+        method: "POST",
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ p_session: row, p_order: o.orderIntent && (o.phone || o.address) ? { call_sid: callSid, customer_name: o.name, customer_phone: o.phone, delivery_address: o.address, status: "lead", notes: row.transcript_summary.slice(0, 1000) } : null }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!r.ok) console.error(`Supabase RPC persist ${r.status} for call …${String(callSid).slice(-4)}`);
+      return;
+    }
     const r = await fetch(`${SUPABASE_URL}/rest/v1/voice_call_sessions`, {
       method: "POST",
       headers: {
@@ -218,6 +229,25 @@ async function askGemini(state, said) {
   throw lastErr || new Error("Gemini unavailable");
 }
 
+// ---- Brain proxy: Render holds NO Gemini secret. When GEMINI_API_KEY is
+// absent but BRAIN_URL is set, the Relay host asks the Vercel deployment
+// (where the key already lives) for the reply over HTTPS. No secret is
+// transferred, printed, or stored on Render.
+const BRAIN_URL = (process.env.BRAIN_URL || "").replace(/\/$/, "");
+async function askBrain(state, said) {
+  if (process.env.GEMINI_API_KEY) return askGemini(state, said);
+  if (!BRAIN_URL) throw new Error("No GEMINI_API_KEY and no BRAIN_URL configured");
+  const r = await fetch(`${BRAIN_URL}/grace-reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ said: String(said).slice(0, 500), turns: state.turns.slice(-12) }),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error(`Brain proxy ${r.status}`);
+  const d = await r.json();
+  return speechNormalize(d.reply);
+}
+
 // ---- TwiML builders ----------------------------------------------------------
 const sayGather = (text) => `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -258,6 +288,34 @@ function validTwilioSignature(req) {
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
+app.use(express.json({ limit: "32kb" }));
+
+// Brain endpoint: only useful where GEMINI_API_KEY exists (Vercel). Fixed
+// Grace system prompt, capped input/output, per-IP rate limit — not a
+// general Gemini proxy.
+const brainHits = new Map();
+app.post("/grace-reply", async (req, res) => {
+  if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: "brain not configured here" });
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const hits = (brainHits.get(ip) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 30) return res.status(429).json({ error: "rate limited" });
+  hits.push(now); brainHits.set(ip, hits);
+  const said = String(req.body?.said || "").trim().slice(0, 500);
+  if (!said) return res.status(400).json({ error: "said required" });
+  const turns = Array.isArray(req.body?.turns) ? req.body.turns.slice(-12)
+    .filter((t) => t && (t.role === "caller" || t.role === "grace"))
+    .map((t) => ({ role: t.role, text: String(t.text || "").slice(0, 240) })) : [];
+  const fast = fastPath(said);
+  if (fast) return res.json({ reply: fast.reply, end: Boolean(fast.end) });
+  try {
+    const reply = await askGemini({ turns }, said);
+    res.json({ reply });
+  } catch (e) {
+    console.error("Brain endpoint error:", e.message);
+    res.status(502).json({ error: "brain unavailable" });
+  }
+});
 
 app.get("/", (req, res) => {
   res.send(`Grace Health Hub voice hotline is running (${USE_RELAY ? "ConversationRelay" : "Say/Gather fallback"}). POST /incoming-call for Twilio.`);
@@ -305,7 +363,7 @@ app.post("/respond", async (req, res) => {
     return res.type("text/xml").send(fast.end ? sayHangup(fast.reply) : sayGather(fast.reply));
   }
   try {
-    const reply = await askGemini(state, said);
+    const reply = await askBrain(state, said);
     remember(state, "caller", said); remember(state, "grace", reply);
     persistSession(req.body.CallSid, state, "gather");
     console.log(`Agent (${Date.now() - started}ms): ${reply}`);
@@ -360,7 +418,7 @@ wss.on("connection", (ws) => {
     const started = Date.now();
     const fast = fastPath(said);
     try {
-      const reply = fast ? fast.reply : await askGemini(state, said);
+      const reply = fast ? fast.reply : await askBrain(state, said);
       remember(state, "caller", said); remember(state, "grace", reply);
       persistSession(callSid, state, "relay", Boolean(fast && fast.end));
       console.log(`Relay agent (${Date.now() - started}ms): ${reply}`);
