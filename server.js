@@ -37,17 +37,21 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
 
 // Twilio TTS does not support en-NG (verified live 2026-12-12: ERROR 13520 /
 // WARNING 13331 on every call). en-GB is the closest supported locale.
-const VOICE = "Google.en-GB-Standard-A"; // Say/Gather fallback voice (live)
+const VOICE = "Polly.Amy"; // Say/Gather fallback: Amazon Polly Amy (en-GB). Samuel: no Google voice alternative (2026-12-12).
 // Relay voice (Samuel, 2026-12-12: ElevenLabs if free, pick the best):
 // ElevenLabs via ConversationRelay needs NO ElevenLabs account/API key/card
 // and burns NO ElevenLabs credits — TTS is included in Twilio's flat
 // ConversationRelay fee ($0.07/min + voice minutes, same for Google/Amazon/
 // ElevenLabs). Direct ElevenLabs free tier (10k credits/mo, non-commercial)
 // is NOT used. Jessica = warm, professional female. If Twilio returns
-// 64101 block_elevenlabs (account not enabled), flip env to Google:
-// RELAY_TTS_PROVIDER=Google RELAY_VOICE=Google.en-GB-Standard-A
+// 64101 block_elevenlabs (account not enabled), flip env to the Amazon
+// Polly fallback (Samuel: no Google voice alternative, 2026-12-12):
+// RELAY_TTS_PROVIDER=Amazon RELAY_VOICE=Amy
 const RELAY_TTS_PROVIDER = process.env.RELAY_TTS_PROVIDER || "ElevenLabs";
 const RELAY_VOICE = process.env.RELAY_VOICE || "cgSgspJ2msm6clMCkdW9-v4"; // Jessica
+// Fallback defaults (only used if the env flip above is made):
+const FALLBACK_RELAY_TTS_PROVIDER = "Amazon";
+const FALLBACK_RELAY_VOICE = "Amy"; // Amazon Polly Amy, en-GB
 const LANG = "en-GB";
 const GREETING = "Hello, this is Grace Health Hub. How can I help you today?";
 // Speech-recognition hints: product/brand words en-GB STT would mangle.

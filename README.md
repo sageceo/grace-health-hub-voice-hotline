@@ -4,6 +4,8 @@ A real-time voice AI agent for the **Twilio Voice AI Hackathon 2027, Track 1 —
 
 Built on **Twilio Conversation Relay** (Twilio handles speech recognition, text-to-speech and barge-in over a persistent WebSocket) with **Google Gemini** for the conversation. A pure-HTTP Say/Gather fallback keeps the number answering on serverless hosting while the Relay host is provisioned — see `RESEARCH-ITERATION.md` for the honest status and why Relay must be the submitted stack.
 
+**Voice:** primary is ElevenLabs **Jessica** inside ConversationRelay (`ttsProvider=ElevenLabs`, en-GB; no ElevenLabs account/credits needed — TTS is included in Twilio's flat Relay fee). Fallback, if Twilio blocks ElevenLabs (error 64101), is Amazon Polly **Amy** (en-GB): set `RELAY_TTS_PROVIDER=Amazon` and `RELAY_VOICE=Amy`. The Say/Gather fallback likewise speaks with `Polly.Amy`. No Google voice is used as an alternative — see `VOICE-RESEARCH.md`.
+
 ## How it works
 
 1. A caller rings the hotline number.
