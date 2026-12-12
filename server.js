@@ -1,105 +1,310 @@
-// Grace Health Hub voice AI hotline.
-// Twilio Conversation Relay agent for the Twilio Voice AI Hackathon 2027, Track 1.
-// Twilio handles speech recognition, text-to-speech and turn-taking.
-// This server only exchanges JSON text frames over WebSocket, and calls Gemini
-// for the conversation. No audio is processed here.
+// Grace Health Hub voice AI hotline — Twilio Voice AI Hackathon, Track 1.
 //
-// Flow:
-//   1. Twilio calls POST /incoming-call when someone rings the hotline number.
-//   2. We answer with TwiML that hands the caller to <ConversationRelay>,
-//      pointed at our WebSocket /relay endpoint.
-//   3. Twilio opens the WebSocket, sends a `setup` frame, then `prompt` frames
-//      with the caller's transcribed speech.
-//   4. Each final prompt goes to Gemini with the Grace Health Hub instructions.
-//   5. Gemini's reply is sent back as a `text` frame; Twilio speaks it.
+// Two live paths, one brain:
+//  A) ConversationRelay (hackathon-qualifying): Twilio handles STT/TTS/
+//     barge-in over a persistent WebSocket (/relay). Needs a host that holds
+//     WebSockets open (Render/Railway/Cloud Run/Fly). Enable with
+//     USE_CONVERSATION_RELAY=true and PUBLIC_WS_URL=wss://<host>/relay.
+//  B) Say/Gather loop (fallback, works on Vercel serverless): pure HTTP.
+//     Reliable, but Gather is NOT one of the hackathon's listed stacks
+//     (Conversation Relay / Agent Connect / Media Streams / Elastic SIP),
+//     so path A must be live before submission. See RESEARCH-ITERATION.md.
 //
-// Env vars (see .env.example):
-//   GEMINI_API_KEY   Google AI Studio API key (free tier works)
-//   GEMINI_MODEL     default gemini-2.0-flash
-//   PORT             default 8080
-//   PUBLIC_WS_URL    wss:// URL of this server, used in the TwiML
+// Env: GEMINI_API_KEY, GEMINI_MODEL, PORT, PUBLIC_WS_URL,
+//      USE_CONVERSATION_RELAY, TWILIO_AUTH_TOKEN (optional signature check),
+//      PUBLIC_BASE_URL (exact public origin, for signature validation)
 
 const express = require("express");
+const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const fs = require("fs");
 const path = require("path");
 
 const PORT = Number(process.env.PORT || 8080);
-const PUBLIC_WS_URL = process.env.PUBLIC_WS_URL || `ws://localhost:${PORT}/relay`;
+// Render injects RENDER_EXTERNAL_URL; derive the Relay wss URL from it so the
+// service works with zero manual URL config after first deploy.
+const RENDER_URL = process.env.RENDER_EXTERNAL_URL || "";
+const PUBLIC_WS_URL = process.env.PUBLIC_WS_URL
+  || (RENDER_URL ? RENDER_URL.replace(/^http/, "ws") + "/relay" : `ws://localhost:${PORT}/relay`);
+if (!process.env.PUBLIC_BASE_URL && RENDER_URL) process.env.PUBLIC_BASE_URL = RENDER_URL;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const FALLBACK_MODEL = "gemini-3.8-flash";
+const USE_RELAY = process.env.USE_CONVERSATION_RELAY === "true";
 
-const SYSTEM_PROMPT = fs.readFileSync(
-  path.join(__dirname, "system-prompt.md"),
-  "utf8"
-);
-
+const SYSTEM_PROMPT = fs.readFileSync(path.join(__dirname, "system-prompt.md"), "utf8");
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
-const model = genAI.getGenerativeModel({
-  model: GEMINI_MODEL,
-  systemInstruction: SYSTEM_PROMPT,
-});
+
+// Twilio TTS does not support en-NG (verified live 2026-12-12: ERROR 13520 /
+// WARNING 13331 on every call). en-GB is the closest supported locale.
+const VOICE = "Google.en-GB-Standard-A"; // Say/Gather fallback voice (live)
+// Relay voice (Samuel, 2026-12-12: ElevenLabs if free, pick the best):
+// ElevenLabs via ConversationRelay needs NO ElevenLabs account/API key/card
+// and burns NO ElevenLabs credits — TTS is included in Twilio's flat
+// ConversationRelay fee ($0.07/min + voice minutes, same for Google/Amazon/
+// ElevenLabs). Direct ElevenLabs free tier (10k credits/mo, non-commercial)
+// is NOT used. Jessica = warm, professional female. If Twilio returns
+// 64101 block_elevenlabs (account not enabled), flip env to Google:
+// RELAY_TTS_PROVIDER=Google RELAY_VOICE=Google.en-GB-Standard-A
+const RELAY_TTS_PROVIDER = process.env.RELAY_TTS_PROVIDER || "ElevenLabs";
+const RELAY_VOICE = process.env.RELAY_VOICE || "cgSgspJ2msm6clMCkdW9-v4"; // Jessica
+const LANG = "en-GB";
+const GREETING = "Hello, this is Grace Health Hub. How can I help you today?";
+// Speech-recognition hints: product/brand words en-GB STT would mangle.
+const HINTS = [
+  "Grace Health Hub", "Proslick", "Faforon", "Salud", "Spidex 21", "Spidex 19",
+  "Prostate Care Support Pack", "prostate", "urinate", "urination", "naira",
+  "seventy five thousand", "fifteen thousand", "delivery", "order",
+].join(", ");
+
+const escapeXml = (s) =>
+  String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+// Make model text speakable: naira sign, markdown, lists, long replies.
+function speechNormalize(text) {
+  let t = String(text || "")
+    .replace(/₦\s?([\d,]+)/g, "$1 naira")
+    .replace(/NGN\s?([\d,]+)/gi, "$1 naira")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/[*_`#>]/g, "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Cap at ~2 sentences / 320 chars: long answers are painful on a call.
+  const sentences = t.match(/[^.!?]+[.!?]+/g) || [t];
+  t = sentences.slice(0, 3).join(" ").trim();
+  if (t.length > 380) t = t.slice(0, 377).replace(/\s+\S*$/, "") + "…";
+  return t || "Sorry, could you say that again?";
+}
+
+// ---- Conversation memory (per CallSid) -------------------------------------
+// Serverless instances are warm for a call's duration in practice; history
+// lives in-process keyed by CallSid, never in URLs (no PII in logs).
+const calls = new Map();
+function callState(sid) {
+  const key = sid || "unknown";
+  let s = calls.get(key);
+  if (!s) { s = { turns: [], empty: 0, ts: Date.now() }; calls.set(key, s); }
+  s.ts = Date.now();
+  if (calls.size > 500) { // opportunistic TTL sweep
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const [k, v] of calls) if (v.ts < cutoff) calls.delete(k);
+  }
+  return s;
+}
+function remember(state, role, text) {
+  state.turns.push({ role, text: String(text).slice(0, 240) });
+  if (state.turns.length > 12) state.turns = state.turns.slice(-12);
+}
+
+// ---- Supabase persistence (Samuel's free stack: Render + UptimeRobot ping
+// + Supabase so restarts don't forget). Optional + fail-open: without
+// SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY in the host env, calls still work
+// and history stays in-process. Service-role key lives ONLY in Render env.
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const persistEnabled = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
+function extractOrder(state) {
+  const caller = state.turns.filter((t) => t.role === "caller").map((t) => t.text).join(" ");
+  const phone = (caller.match(/(?:\+?234|0)[789][01]\d{8}/) || [])[0] || null;
+  const name = (caller.match(/my name is ([A-Za-z][A-Za-z' -]{1,40})/i) || [])[1]?.trim() || null;
+  const address = (caller.match(/(?:address is|deliver to|delivery address[: ]+)([^.]{5,120})/i) || [])[1]?.trim() || null;
+  const orderIntent = /\b(order|buy|purchase|i want (the|to)|send me|deliver)/i.test(caller);
+  return { phone, name, address, orderIntent };
+}
+
+async function persistSession(callSid, state, mode, ended = false) {
+  if (!persistEnabled || !callSid) return;
+  const o = extractOrder(state);
+  const row = {
+    call_sid: callSid,
+    mode,
+    order_intent: o.orderIntent,
+    customer_name: o.name,
+    customer_phone: o.phone,
+    delivery_address: o.address,
+    transcript_summary: state.turns.map((t) => `${t.role}: ${t.text}`).join("\n").slice(0, 4000),
+    turns: state.turns,
+    updated_at: new Date().toISOString(),
+    ...(ended ? { ended_at: new Date().toISOString() } : {}),
+  };
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/voice_call_sessions`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates,return=minimal",
+      },
+      body: JSON.stringify(row),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) console.error(`Supabase persist ${r.status} for call …${String(callSid).slice(-4)}`);
+    if (o.orderIntent && (o.phone || o.address)) {
+      await fetch(`${SUPABASE_URL}/rest/v1/voice_orders`, {
+        method: "POST",
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates,return=minimal",
+        },
+        body: JSON.stringify({
+          call_sid: callSid, customer_name: o.name, customer_phone: o.phone,
+          delivery_address: o.address, status: "lead",
+          notes: row.transcript_summary.slice(0, 1000),
+          updated_at: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(4000),
+      });
+    }
+  } catch (e) {
+    console.error("Supabase persist failed (call continues):", e.message);
+  }
+}
+
+// ---- Deterministic fast paths ----------------------------------------------
+// Instant, guardrail-safe answers for the turns judges/callers always hit.
+// Returns {reply, end?} or null to fall through to Gemini.
+function fastPath(said) {
+  const s = said.toLowerCase();
+  if (/\b(blood in (my |the )?urine|can(not|'t) (pass|urinate)|unable to urinate|severe pain|stroke|chest pain|collapse)/.test(s))
+    return { reply: "That sounds serious, please see a doctor urgently. I will also hand you to a human from our team. Please do not wait on this call." };
+  if (/\b(human|real person|agent|representative|speak to (someone|a person)|customer care)/.test(s))
+    return { reply: "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment." };
+  if (/\b(how much|price|cost|how many naira)/.test(s))
+    return { reply: "The Prostate Care Support Pack, all five products, is 75,000 naira. Single products are 15,000 naira each. Would you like to order the pack?" };
+  if (/\b(dosage|how (do i|to) (take|use)|how many (times|tablets|capsules)|duration|how long (does|will) (it|the pack) last)/.test(s))
+    return { reply: "Dosage and quantities are given after your order is placed, so you use it correctly. Shall I help you place the order?" };
+  if (/\b(refund|money back)/.test(s))
+    return { reply: "We do not offer refunds, sir. What I can do is make sure you order the right thing. What would you like to know?" };
+  if (/^(bye|goodbye|thank you,? bye|that is all|that's all|no,? thank you)\b/.test(s))
+    return { reply: "Thank you for calling Grace Health Hub. Take care, and goodbye.", end: true };
+  return null;
+}
+
+// ---- Gemini with history, tight timeouts ------------------------------------
+async function askGemini(state, said) {
+  const history = state.turns.map((t) => ({
+    role: t.role === "caller" ? "user" : "model",
+    parts: [{ text: t.text }],
+  }));
+  const started = Date.now();
+  let lastErr;
+  for (const name of [GEMINI_MODEL, FALLBACK_MODEL]) {
+    // Fallback only if primary failed fast; never blow Twilio's webhook window.
+    if (name === FALLBACK_MODEL && Date.now() - started > 3000) break;
+    try {
+      const m = genAI.getGenerativeModel({
+        model: name,
+        systemInstruction: SYSTEM_PROMPT,
+        generationConfig: { maxOutputTokens: 140, temperature: 0.6 },
+      });
+      const chat = m.startChat({ history });
+      const result = await chat.sendMessage(said, { timeout: 6500 });
+      return speechNormalize(result.response.text());
+    } catch (e) {
+      lastErr = e;
+      console.error(`Model ${name} failed in ${Date.now() - started}ms:`, e.message);
+    }
+  }
+  throw lastErr || new Error("Gemini unavailable");
+}
+
+// ---- TwiML builders ----------------------------------------------------------
+const sayGather = (text) => `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="dtmf speech" language="${LANG}" speechTimeout="auto" timeout="6" maxSpeechTime="30" profanityFilter="false" hints="${escapeXml(HINTS)}" actionOnEmptyResult="true" action="/respond" method="POST">
+    <Say voice="${VOICE}" language="${LANG}">${escapeXml(speechNormalize(text))}</Say>
+  </Gather>
+</Response>`;
+
+const sayHangup = (text) => `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say voice="${VOICE}" language="${LANG}">${escapeXml(speechNormalize(text))}</Say>
+  <Hangup/>
+</Response>`;
+
+const relayTwiml = () => `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect>
+    <ConversationRelay url="${escapeXml(PUBLIC_WS_URL)}" welcomeGreeting="${escapeXml(GREETING)}" welcomeGreetingInterruptible="any" interruptible="any" interruptSensitivity="medium" ignoreBackchannel="true" echoPromptFiltering="true" dtmfDetection="true" profanityFilter="false" language="${LANG}" ttsProvider="${RELAY_TTS_PROVIDER}" voice="${RELAY_VOICE}" transcriptionProvider="Deepgram" hints="${escapeXml(HINTS)}" />
+  </Connect>
+</Response>`;
+
+// ---- Optional Twilio signature validation ------------------------------------
+// Active only when TWILIO_AUTH_TOKEN is set. HMAC-SHA1 over URL + sorted
+// POST params, per Twilio docs. PUBLIC_BASE_URL must be the exact origin
+// Twilio was configured with, or validation will (correctly) fail.
+function validTwilioSignature(req) {
+  const token = process.env.TWILIO_AUTH_TOKEN;
+  if (!token) return true;
+  const sig = req.header("X-Twilio-Signature") || "";
+  const base = process.env.PUBLIC_BASE_URL || `https://${req.headers.host}`;
+  const url = base.replace(/\/$/, "") + req.originalUrl;
+  const data = url + Object.keys(req.body || {}).sort()
+    .map((k) => k + req.body[k]).join("");
+  const expected = crypto.createHmac("sha1", token).update(Buffer.from(data, "utf8")).digest("base64");
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 
-// Health check (also proves the server is up for the deploy host).
 app.get("/", (req, res) => {
-  res.send("Grace Health Hub voice hotline is running. POST /incoming-call for Twilio.");
+  res.send(`Grace Health Hub voice hotline is running (${USE_RELAY ? "ConversationRelay" : "Say/Gather fallback"}). POST /incoming-call for Twilio.`);
 });
-
-// Vercel serverless cannot hold the ConversationRelay WebSocket open, which
-// made live calls fail with Twilio's "application error". The live route is
-// therefore a pure-HTTP Say/Gather loop; /relay below stays for a host that
-// supports persistent WebSockets.
-// Twilio TTS does not support en-NG: voice Google.en-NG-Standard-A /
-// language en-NG made every live call fail with ERROR 13520 "Say: Invalid
-// text" + WARNING 13331 "language not supported by TTS engine" (verified in
-// Twilio Console 2026-12-12). en-GB is the closest supported locale for
-// Nigerian English callers; Google.en-GB-Standard-A is a listed Twilio voice.
-const VOICE = "Google.en-GB-Standard-A";
-const LANG = "en-GB";
-const escapeXml = (s) =>
-  String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-const sayGather = (text) => `<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Gather input="speech" language="${LANG}" speechTimeout="auto" action="/respond" method="POST">
-    <Say voice="${VOICE}" language="${LANG}">${escapeXml(text)}</Say>
-  </Gather>
-  <Say voice="${VOICE}" language="${LANG}">I did not hear anything. Please call again when you are ready. Goodbye.</Say>
-</Response>`;
+app.get("/health", (req, res) => res.json({ ok: true, mode: USE_RELAY ? "relay" : "gather", model: GEMINI_MODEL, persist: persistEnabled, uptime_s: Math.round(process.uptime()) }));
 
 app.post("/incoming-call", (req, res) => {
-  console.log(`Incoming call from ${req.body.From || "unknown"}`);
-  res.type("text/xml").send(
-    sayGather("Hello, this is Grace Health Hub. How can I help you today?")
-  );
+  if (!validTwilioSignature(req)) return res.status(403).send("Invalid signature");
+  const from = String(req.body.From || "unknown");
+  console.log(`Incoming call ${req.body.CallSid || ""} from …${from.slice(-4)}`);
+  callState(req.body.CallSid);
+  res.type("text/xml").send(USE_RELAY ? relayTwiml() : sayGather(GREETING));
 });
 
 app.post("/respond", async (req, res) => {
-  const said = (req.body.SpeechResult || "").trim();
-  console.log(`Caller said: ${said}`);
+  if (!validTwilioSignature(req)) return res.status(403).send("Invalid signature");
+  const started = Date.now();
+  const state = callState(req.body.CallSid);
+  const digits = String(req.body.Digits || "").trim();
+  const said = String(req.body.SpeechResult || "").trim();
+  const confidence = parseFloat(req.body.Confidence);
+
+  // Keypad shortcuts: 0 = human, 1 = price/order.
+  if (digits === "0") return res.type("text/xml").send(sayGather("Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment."));
+  if (digits === "1") return res.type("text/xml").send(sayGather("The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like to order?"));
+
   if (!said) {
-    return res.type("text/xml").send(sayGather("Sorry, I did not catch that. Could you say it again?"));
+    state.empty += 1;
+    if (state.empty >= 3)
+      return res.type("text/xml").send(sayHangup("I still cannot hear you. Please call again when you are ready. Goodbye."));
+    return res.type("text/xml").send(sayGather(
+      state.empty === 1 ? "Sorry, I did not catch that. Could you say it again?"
+                        : "I am still here. Please speak after the tone, or press 0 for a human."));
+  }
+  state.empty = 0;
+  console.log(`Caller said (${Date.now() - started}ms in, conf=${isNaN(confidence) ? "?" : confidence}): ${said}`);
+  if (!isNaN(confidence) && confidence < 0.35 && said.split(/\s+/).length < 4)
+    return res.type("text/xml").send(sayGather("Sorry, the line is not clear. Could you say that again, slowly?"));
+
+  const fast = fastPath(said);
+  if (fast) {
+    remember(state, "caller", said); remember(state, "grace", fast.reply);
+    persistSession(req.body.CallSid, state, "gather", Boolean(fast.end));
+    console.log(`Fast path (${Date.now() - started}ms): ${fast.reply}`);
+    return res.type("text/xml").send(fast.end ? sayHangup(fast.reply) : sayGather(fast.reply));
   }
   try {
-    let result;
-    const models = [GEMINI_MODEL, "gemini-3.8-flash"];
-    let lastErr;
-    for (const name of models) {
-      try {
-        const m = genAI.getGenerativeModel({ model: name, systemInstruction: SYSTEM_PROMPT });
-        result = await m.generateContent(said, { timeout: 10000 });
-        break;
-      } catch (e) {
-        lastErr = e;
-        console.error(`Model ${name} failed:`, e.message);
-      }
-    }
-    if (!result) throw lastErr;
-    const reply = result.response.text().trim();
-    console.log(`Agent: ${reply}`);
+    const reply = await askGemini(state, said);
+    remember(state, "caller", said); remember(state, "grace", reply);
+    persistSession(req.body.CallSid, state, "gather");
+    console.log(`Agent (${Date.now() - started}ms): ${reply}`);
     res.type("text/xml").send(sayGather(reply));
   } catch (err) {
     console.error("Gemini error:", err.message);
@@ -108,82 +313,61 @@ app.post("/respond", async (req, res) => {
 });
 
 const server = app.listen(PORT, () => {
-  console.log(`Grace Health Hub hotline listening on port ${PORT}`);
+  console.log(`Grace Health Hub hotline listening on port ${PORT} (${USE_RELAY ? "ConversationRelay" : "Say/Gather"})`);
   console.log(`Conversation Relay URL: ${PUBLIC_WS_URL}`);
 });
 
+// ---- ConversationRelay WebSocket ---------------------------------------------
 const wss = new WebSocketServer({ server, path: "/relay" });
-
 wss.on("connection", (ws) => {
-  console.log("Conversation Relay connected");
   let callSid = null;
-  let from = null;
-  // One Gemini chat session per call, so the agent remembers the conversation.
-  const chat = model.startChat({
-    history: [],
-    generationConfig: { maxOutputTokens: 200, temperature: 0.7 },
-  });
+  const state = { turns: [], empty: 0, ts: Date.now() };
+  let silenceTimer = null;
+  const armSilence = () => {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => {
+      if (ws.readyState === ws.OPEN)
+        ws.send(JSON.stringify({ type: "text", token: "I am still here. How can I help you?", last: true }));
+    }, 12000);
+  };
+  armSilence();
 
   ws.on("message", async (raw) => {
     let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-
-    if (msg.type === "setup") {
-      callSid = msg.callSid;
-      from = msg.from;
-      console.log(`Call ${callSid} from ${from}`);
-      return;
-    }
-
-    if (msg.type === "prompt") {
-      // Twilio sends interim transcripts; only answer the final one.
-      // The field is `last` in the current protocol; older samples use `isFinal`.
-      const isFinal = msg.last === true || msg.isFinal === true;
-      if (!isFinal) return;
-      const callerSaid = (msg.voicePrompt || "").trim();
-      if (!callerSaid) return;
-      console.log(`Caller (${callSid}): ${callerSaid}`);
-      try {
-        const result = await chat.sendMessage(callerSaid);
-        const reply = result.response.text().trim();
-        console.log(`Agent: ${reply}`);
-        ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
-      } catch (err) {
-        console.error("Gemini error:", err.message);
-        ws.send(JSON.stringify({
-          type: "text",
-          token: "Sorry, I had a little trouble there. Could you say that again?",
-          last: true,
-        }));
-      }
-      return;
-    }
-
-    if (msg.type === "interrupt") {
-      console.log(`Caller interrupted (${callSid})`);
-      return;
-    }
-
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (msg.type === "setup") { callSid = msg.callSid; console.log(`Relay call ${callSid}`); return; }
+    if (msg.type === "interrupt") { console.log(`Caller interrupted (${callSid})`); return; }
     if (msg.type === "dtmf") {
-      console.log(`DTMF ${msg.digit} (${callSid})`);
+      const reply = msg.digit === "0"
+        ? "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment."
+        : msg.digit === "1"
+          ? "The Prostate Care Support Pack, all five products, is 75,000 naira. Singles are 15,000 naira each. Would you like to order?"
+          : null;
+      if (reply) ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
       return;
     }
-
-    if (msg.type === "error") {
-      console.error(`Relay error (${callSid}):`, msg.description || msg);
-      return;
+    if (msg.type === "error") { console.error(`Relay error (${callSid}):`, msg.description || msg); return; }
+    if (msg.type !== "prompt") return;
+    const isFinal = msg.last === true || msg.isFinal === true;
+    if (!isFinal) return;
+    const said = String(msg.voicePrompt || "").trim();
+    if (!said) return;
+    clearTimeout(silenceTimer);
+    const started = Date.now();
+    const fast = fastPath(said);
+    try {
+      const reply = fast ? fast.reply : await askGemini(state, said);
+      remember(state, "caller", said); remember(state, "grace", reply);
+      persistSession(callSid, state, "relay", Boolean(fast && fast.end));
+      console.log(`Relay agent (${Date.now() - started}ms): ${reply}`);
+      ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
+      if (fast && fast.end) ws.send(JSON.stringify({ type: "end" }));
+    } catch (err) {
+      console.error("Gemini error:", err.message);
+      ws.send(JSON.stringify({ type: "text", token: "Sorry, I had a little trouble there. Could you say that again?", last: true }));
     }
+    armSilence();
   });
-
-  ws.on("close", () => {
-    console.log(`Call ended (${callSid})`);
-  });
-
-  ws.on("error", (err) => {
-    console.error(`WebSocket error (${callSid}):`, err.message);
-  });
+  ws.on("close", () => { clearTimeout(silenceTimer); persistSession(callSid, state, "relay", true); console.log(`Relay call ended (${callSid})`); });
+  ws.on("error", (err) => console.error(`WebSocket error (${callSid}):`, err.message));
 });

@@ -1,0 +1,31 @@
+# Render Blueprint — Grace Health Hub voice hotline (ConversationRelay host)
+# Samuel's free stack: Render free web service (persistent WebSocket)
+# + UptimeRobot pinging /health every 5 min (never sleeps)
+# + Supabase persistence (restarts don't forget).
+# Secrets are sync:false — set them in the Render dashboard only,
+# never in this file, chat, or the repo.
+services:
+  - type: web
+    name: grace-health-hub-voice-hotline
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: USE_CONVERSATION_RELAY
+        value: "true"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: SUPABASE_URL
+        value: https://wpabklnjkmcjvxgonnnb.supabase.co
+      # PUBLIC_WS_URL / PUBLIC_BASE_URL are derived in server.js from
+      # RENDER_EXTERNAL_URL — no manual URL config needed.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false

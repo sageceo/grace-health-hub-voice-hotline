@@ -2,7 +2,7 @@
 
 A real-time voice AI agent for the **Twilio Voice AI Hackathon 2027, Track 1 — The Voice AI Agent**. Callers ring a phone number and talk to Grace, the voice of Grace Health Hub, a Nigerian health brand. She answers prostate-health questions, takes supplement orders, and books consultations — over a live phone call.
 
-Built with **Twilio Conversation Relay** (Twilio handles speech recognition, text-to-speech and turn-taking) and **Google Gemini** for the conversation. The server only exchanges JSON text frames over WebSocket; no audio is processed here.
+Built on **Twilio Conversation Relay** (Twilio handles speech recognition, text-to-speech and barge-in over a persistent WebSocket) with **Google Gemini** for the conversation. A pure-HTTP Say/Gather fallback keeps the number answering on serverless hosting while the Relay host is provisioned — see `RESEARCH-ITERATION.md` for the honest status and why Relay must be the submitted stack.
 
 ## How it works
 
