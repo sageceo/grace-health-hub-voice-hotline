@@ -111,6 +111,27 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || "";
 const SUPABASE_ANON = !process.env.SUPABASE_SERVICE_ROLE_KEY && Boolean(process.env.SUPABASE_ANON_KEY);
 const persistEnabled = Boolean(SUPABASE_URL && SUPABASE_KEY);
+// New Supabase publishable keys (sb_publishable_…) are NOT JWTs: sending one
+// as Authorization: Bearer makes PostgREST reject with 401 (verified live
+// 2026-12-12 — Samuel's test call persisted 0 rows despite persist:true).
+// Publishable keys go in the apikey header ONLY; legacy JWT anon/service
+// keys (eyJ…) keep apikey + Bearer.
+const SUPABASE_PUBLISHABLE = SUPABASE_KEY.startsWith("sb_publishable_");
+function supabaseHeaders(extra = {}) {
+  return SUPABASE_PUBLISHABLE
+    ? { apikey: SUPABASE_KEY, "Content-Type": "application/json", ...extra }
+    : { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json", ...extra };
+}
+// Real last-persist outcome for /health — persist:true alone only means
+// "configured", which masked the 401 above. No PII, no key material.
+let lastPersist = { ok: null, status: null, at: null, error: null };
+async function notePersist(r, callSid) {
+  const body = r.ok ? "" : (await r.text().catch(() => "")).slice(0, 200).replace(/\d{7,}/g, "…");
+  lastPersist = { ok: r.ok, status: r.status, at: new Date().toISOString(), error: r.ok ? null : body };
+  if (r.ok) console.log(`Supabase persist ok (${r.status}) for call …${String(callSid).slice(-4)}`);
+  else console.error(`Supabase persist FAILED ${r.status} for call …${String(callSid).slice(-4)}: ${body}`);
+  return r.ok;
+}
 
 function extractOrder(state) {
   const caller = state.turns.filter((t) => t.role === "caller").map((t) => t.text).join(" ");
@@ -140,34 +161,24 @@ async function persistSession(callSid, state, mode, ended = false) {
     if (SUPABASE_ANON) {
       const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/voice_persist_session`, {
         method: "POST",
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
+        headers: supabaseHeaders(),
         body: JSON.stringify({ p_session: row, p_order: o.orderIntent && (o.phone || o.address) ? { call_sid: callSid, customer_name: o.name, customer_phone: o.phone, delivery_address: o.address, status: "lead", notes: row.transcript_summary.slice(0, 1000) } : null }),
         signal: AbortSignal.timeout(4000),
       });
-      if (!r.ok) console.error(`Supabase RPC persist ${r.status} for call …${String(callSid).slice(-4)}`);
+      await notePersist(r, callSid);
       return;
     }
     const r = await fetch(`${SUPABASE_URL}/rest/v1/voice_call_sessions`, {
       method: "POST",
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "resolution=merge-duplicates,return=minimal",
-      },
+      headers: supabaseHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
       body: JSON.stringify(row),
       signal: AbortSignal.timeout(4000),
     });
-    if (!r.ok) console.error(`Supabase persist ${r.status} for call …${String(callSid).slice(-4)}`);
+    await notePersist(r, callSid);
     if (o.orderIntent && (o.phone || o.address)) {
       await fetch(`${SUPABASE_URL}/rest/v1/voice_orders`, {
         method: "POST",
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates,return=minimal",
-        },
+        headers: supabaseHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
         body: JSON.stringify({
           call_sid: callSid, customer_name: o.name, customer_phone: o.phone,
           delivery_address: o.address, status: "lead",
@@ -178,6 +189,7 @@ async function persistSession(callSid, state, mode, ended = false) {
       });
     }
   } catch (e) {
+    lastPersist = { ok: false, status: null, at: new Date().toISOString(), error: String(e.message).slice(0, 200) };
     console.error("Supabase persist failed (call continues):", e.message);
   }
 }
@@ -321,7 +333,7 @@ app.post("/grace-reply", async (req, res) => {
 app.get("/", (req, res) => {
   res.send(`Grace Health Hub voice hotline is running (${USE_RELAY ? "ConversationRelay" : "Say/Gather fallback"}). POST /incoming-call for Twilio.`);
 });
-app.get("/health", (req, res) => res.json({ ok: true, mode: USE_RELAY ? "relay" : "gather", model: GEMINI_MODEL, persist: persistEnabled, uptime_s: Math.round(process.uptime()) }));
+app.get("/health", (req, res) => res.json({ ok: true, mode: USE_RELAY ? "relay" : "gather", model: GEMINI_MODEL, persist: persistEnabled, persist_key: SUPABASE_PUBLISHABLE ? "publishable" : persistEnabled ? "jwt" : "none", persist_last: lastPersist, uptime_s: Math.round(process.uptime()) }));
 
 app.post("/incoming-call", (req, res) => {
   if (!validTwilioSignature(req)) return res.status(403).send("Invalid signature");
