@@ -52,16 +52,22 @@ app.get("/", (req, res) => {
 // made live calls fail with Twilio's "application error". The live route is
 // therefore a pure-HTTP Say/Gather loop; /relay below stays for a host that
 // supports persistent WebSockets.
-const VOICE = "Google.en-NG-Standard-A";
+// Twilio TTS does not support en-NG: voice Google.en-NG-Standard-A /
+// language en-NG made every live call fail with ERROR 13520 "Say: Invalid
+// text" + WARNING 13331 "language not supported by TTS engine" (verified in
+// Twilio Console 2026-12-12). en-GB is the closest supported locale for
+// Nigerian English callers; Google.en-GB-Standard-A is a listed Twilio voice.
+const VOICE = "Google.en-GB-Standard-A";
+const LANG = "en-GB";
 const escapeXml = (s) =>
   String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 const sayGather = (text) => `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" language="en-NG" speechTimeout="auto" action="/respond" method="POST">
-    <Say voice="${VOICE}">${escapeXml(text)}</Say>
+  <Gather input="speech" language="${LANG}" speechTimeout="auto" action="/respond" method="POST">
+    <Say voice="${VOICE}" language="${LANG}">${escapeXml(text)}</Say>
   </Gather>
-  <Say voice="${VOICE}">I did not hear anything. Please call again when you are ready. Goodbye.</Say>
+  <Say voice="${VOICE}" language="${LANG}">I did not hear anything. Please call again when you are ready. Goodbye.</Say>
 </Response>`;
 
 app.post("/incoming-call", (req, res) => {
