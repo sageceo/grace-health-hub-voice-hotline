@@ -207,8 +207,14 @@ function fastPath(said) {
     return { reply: "That sounds serious, please see a doctor urgently. I will also hand you to a human from our team. Please do not wait on this call." };
   if (/\b(human|real person|agent|representative|speak to (someone|a person)|customer care)/.test(s))
     return { reply: "Of course. I will connect you to a human from Grace Health Hub. Please hold on a moment." };
-  if (/\b(how much|price|cost|how many naira)/.test(s))
+  if (/\b(how much|price|cost|how many naira)/.test(s)) {
+    // Only the five prostate singles + pack have verified prices. Any other
+    // named product: human confirms — never answer with the pack (Samuel:
+    // stop pack, pack, pack) and never invent a price.
+    if (/spidex\s*(12|15|17|18|20)|be cool|coffee|toothpaste|salud extra/.test(s))
+      return { reply: "For that one, a human from our team will confirm the current price for you. May I take your name and phone number so they can reach you?" };
     return { reply: "The Prostate Care Support Pack, all five products, is 75,000 naira. Single products are 15,000 naira each. Would you like help ordering, or more detail first?" };
+  }
   if (/\b(dosage|how (do i|to) (take|use)|how many (times|tablets|capsules)|duration|how long (does|will) (it|the pack) last)/.test(s))
     return { reply: "Dosage and quantities are given after your order is placed, so you use it correctly. Would you like more detail first, or help ordering when you are ready?" };
   if (/\b(refund|money back)/.test(s))
